@@ -775,6 +775,8 @@ class Consumo(unittest.TestCase):
 class RevisaoDaTranscricao(unittest.TestCase):
     def test_com_openai_a_revisao_usa_o_mesmo_provedor(self):
         import main
+        from seguranca import Limitador
+        main.limitador = Limitador(None)  # nunca o MongoDB do .env
 
         ia = Falso(["Texto revisado."])
         original = main.provider_do_servidor
@@ -1028,6 +1030,8 @@ class ExcluirDocumento(unittest.TestCase):
 
     def test_tira_so_o_documento_do_dono(self):
         import main
+        from seguranca import Limitador
+        main.limitador = Limitador(None)  # nunca o MongoDB do .env
 
         casos = [{"user_id": "A", "caso_id": "c1", "documents": [{"id": "d1", "name": "errado.pdf"},
                                                                  {"id": "d2", "name": "certo.pdf"}]}]
@@ -1081,7 +1085,7 @@ class StreamDosProvedores(unittest.TestCase):
                     {"type": "response.output_text.delta", "delta": "a"},
                     {"type": "response.failed", "response": {"error": {"message": "sem crédito"}}}]))
                 falso.OpenAI = lambda api_key: _Obj(responses=falhas)
-                with self.assertRaises(LLMError) as erro:
+                with self.assertRaises(LLMError) as erro, self.assertLogs("sophia.ia", "ERROR") as logs:
                     list(OpenAIProvider("sk-teste").generate_stream("s", "u"))
         finally:
             if original is None:
@@ -1092,7 +1096,9 @@ class StreamDosProvedores(unittest.TestCase):
         self.assertIs(pedidos[0]["stream"], True)
         self.assertNotIn("text", pedidos[0])  # o chat é texto livre, nunca JSON forçado
         self.assertEqual(provedor.tirar_consumo()["entrada"], 90)
-        self.assertIn("sem crédito", str(erro.exception))
+        # O motivo do provedor vai para o log; quem usa o sistema vê só a frase genérica.
+        self.assertEqual(str(erro.exception), "Falha ao chamar a OpenAI. Tente de novo em instantes.")
+        self.assertIn("sem crédito", "\n".join(logs.output))
 
     def test_groq_le_o_sse_e_o_uso_do_ultimo_pedaco(self):
         import contextlib

@@ -7,6 +7,7 @@ pois os provedores descontinuam modelos com frequência.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -15,9 +16,18 @@ from typing import Iterator
 
 from .busca_web import dominios_da_busca
 
+log = logging.getLogger("sophia.ia")
+
 
 class LLMError(RuntimeError):
     """Erro de comunicação com o provedor de IA escolhido pelo usuário."""
+
+
+def _falha(servico: str, detalhe: object) -> LLMError:
+    """O detalhe do provedor (pode citar parte da chave, o modelo ou a conta) vai só para o log;
+    quem usa o sistema vê uma frase genérica."""
+    log.error("Falha ao chamar %s: %s", servico, detalhe)
+    return LLMError(f"Falha ao chamar {servico}. Tente de novo em instantes.")
 
 
 def busca_web_ligada() -> bool:
@@ -101,7 +111,7 @@ class OpenAIProvider(BaseLLMProvider):
         try:
             resp = client.responses.create(**kwargs)
         except Exception as e:  # noqa: BLE001
-            raise LLMError(f"Falha ao chamar a OpenAI: {e}") from e
+            raise _falha("a OpenAI", e) from e
         self._registrar_resposta(resp)
         return resp.output_text or ""
 
@@ -120,13 +130,13 @@ class OpenAIProvider(BaseLLMProvider):
                     self._registrar_resposta(_campo(evento, "response"))
                 elif tipo == "response.failed":
                     falha = _campo(_campo(evento, "response"), "error")
-                    raise LLMError(f"Falha ao chamar a OpenAI: {_campo(falha, 'message') or 'resposta interrompida'}")
+                    raise _falha("a OpenAI", _campo(falha, 'message') or 'resposta interrompida')
                 elif tipo == "error":
-                    raise LLMError(f"Falha ao chamar a OpenAI: {_campo(evento, 'message') or 'erro no stream'}")
+                    raise _falha("a OpenAI", _campo(evento, 'message') or 'erro no stream')
         except LLMError:
             raise
         except Exception as e:  # noqa: BLE001
-            raise LLMError(f"Falha ao chamar a OpenAI: {e}") from e
+            raise _falha("a OpenAI", e) from e
 
     def _registrar_resposta(self, resp) -> None:
         """Tokens gastos e páginas consultadas de uma resposta completa."""
@@ -212,7 +222,7 @@ class AnthropicProvider(BaseLLMProvider):
             resp = client.messages.create(**kwargs)
             return "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
         except Exception as e:  # noqa: BLE001
-            raise LLMError(f"Falha ao chamar a Anthropic: {e}") from e
+            raise _falha("a Anthropic", e) from e
 
 
 class GoogleProvider(BaseLLMProvider):
@@ -235,7 +245,7 @@ class GoogleProvider(BaseLLMProvider):
             )
             return resp.text or ""
         except Exception as e:  # noqa: BLE001
-            raise LLMError(f"Falha ao chamar o Google Gemini: {e}") from e
+            raise _falha("o Google Gemini", e) from e
 
 
 class GroqProvider(BaseLLMProvider):
@@ -261,7 +271,7 @@ class GroqProvider(BaseLLMProvider):
                 r = httpx.post(self.URL, json=body, timeout=120.0,
                                headers={"Authorization": f"Bearer {self.api_key}"})
             except httpx.HTTPError as e:
-                raise LLMError(f"Falha ao chamar o Groq: {e}") from e
+                raise _falha("o Groq", e) from e
             if r.status_code == 429 and tentativa < self.TENTATIVAS_LIMITE - 1:
                 # Limite de tokens por minuto: espera o que o Groq pede e tenta de novo.
                 time.sleep(self._espera(r))
@@ -269,7 +279,7 @@ class GroqProvider(BaseLLMProvider):
             if r.status_code == 429:
                 raise LLMError("A IA atingiu o limite de uso por minuto. Aguarde alguns segundos e tente de novo.")
             if r.status_code != 200:
-                raise LLMError(f"Groq retornou status {r.status_code}: {r.text[:300]}")
+                raise _falha("o Groq", f"status {r.status_code}: {r.text[:300]}")
             dados = r.json()
             self._somar_uso_groq(dados.get("usage") or {})
             return dados["choices"][0]["message"]["content"] or ""
@@ -298,7 +308,7 @@ class GroqProvider(BaseLLMProvider):
                         if r.status_code == 429:
                             raise LLMError("A IA atingiu o limite de uso por minuto. "
                                            "Aguarde alguns segundos e tente de novo.")
-                        raise LLMError(f"Groq retornou status {r.status_code}: {r.text[:300]}")
+                        raise _falha("o Groq", f"status {r.status_code}: {r.text[:300]}")
                     for linha in r.iter_lines():
                         if not linha.startswith("data:"):
                             continue
@@ -313,7 +323,7 @@ class GroqProvider(BaseLLMProvider):
                                 yield trecho
                     return
             except httpx.HTTPError as e:
-                raise LLMError(f"Falha ao chamar o Groq: {e}") from e
+                raise _falha("o Groq", e) from e
         raise LLMError("A IA não respondeu. Tente de novo.")
 
     def _somar_uso_groq(self, uso) -> None:

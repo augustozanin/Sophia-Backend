@@ -14,6 +14,10 @@ import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import main  # noqa: E402
+from seguranca import Limitador  # noqa: E402
+
+# Limite de uso só em memória: o teste nunca escreve no MongoDB do .env.
+main.limitador = Limitador(None)
 
 SEM_CHAVES = {"OPENAI_API_KEY": "", "GROQ_API_KEY": "", "VERCEL": ""}
 # A classe de verdade, guardada antes de o teste trocar httpx.AsyncClient pela falsa.
