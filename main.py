@@ -8,6 +8,7 @@ máquina sem a chave da OpenAI.
 import asyncio
 import io
 import json
+import logging
 import os
 import time
 import uuid
@@ -34,6 +35,7 @@ from analise.storage import Armazenamento
 from login_google import LoginGoogleIndisponivel, TokenGoogleInvalido, verificar_credencial
 from prazos.router import criar_router as criar_router_prazos
 from prazos.storage import ArmazenamentoPrazos
+from seguranca import Limitador, ProtecaoDaApi, origens_cors, protecao_ligada, resposta_429
 
 PASTA_BACK = Path(__file__).resolve().parent
 # override: o .env do backend vale mesmo se a variável já chegou vazia no processo.
@@ -41,13 +43,17 @@ load_dotenv(PASTA_BACK / ".env", override=True)
 load_dotenv(PASTA_BACK.parent / ".env.local")
 load_dotenv(PASTA_BACK.parent / ".env")
 
+log = logging.getLogger("sophia")
+
 app = FastAPI(title="Sophia — API")
 
+# O navegador não chama este backend direto (só o servidor do Next): nenhuma origem é aceita,
+# salvo as listadas em SOPHIA_CORS_ORIGENS.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=origens_cors(),
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type"],
 )
 
 MONGODB_URI = os.getenv("MONGODB_URI")
@@ -71,6 +77,11 @@ case_collection = mongo_db["case"] if mongo_db is not None else None
 armazenamento_ia = Armazenamento(mongo_db) if mongo_db is not None else None
 # Acompanhamento de prazos (módulo `prazos`): monitoramentos, intimações do DJEN e prazos.
 armazenamento_prazos = ArmazenamentoPrazos(mongo_db) if mongo_db is not None else None
+# Chave entre o Next e o backend + limite de uso por rota (seguranca.py).
+limitador = Limitador(mongo_db)
+app.add_middleware(ProtecaoDaApi, limitador=lambda: limitador)
+if not protecao_ligada():
+    log.warning("SOPHIA_API_SECRET não definida: o backend aceita chamadas sem a chave do Next.")
 USERS_FILE = PASTA_BACK / "data" / "users.json"
 CASES_FILE = PASTA_BACK / "data" / "cases.json"
 STATUS_CASO = {"gravacao_pendente", "em_analise", "concluido"}
@@ -294,7 +305,8 @@ async def _transcrever_por_api(
             try:
                 resposta = await client.post(url, headers=headers, files=files, data=data)
             except httpx.HTTPError as exc:
-                raise TranscricaoErro(f"Falha ao falar com {servico}: {exc}") from exc
+                log.error("transcrição: falha de rede com %s: %s", servico, exc)
+                raise TranscricaoErro(f"Falha ao falar com {servico}. Tente de novo.") from exc
             if resposta.status_code == 429 and tentativa < 2:
                 espera = 1.5
                 try:
@@ -304,8 +316,10 @@ async def _transcrever_por_api(
                 await asyncio.sleep(espera)
                 continue
             if resposta.status_code != 200:
+                # O corpo do erro do provedor pode citar a conta ou parte da chave: só no log.
+                log.error("transcrição: %s respondeu %s: %s", servico, resposta.status_code, resposta.text[:300])
                 raise TranscricaoErro(
-                    f"A transcrição ({servico}) retornou status {resposta.status_code}: {resposta.text[:300]}"
+                    f"A transcrição ({servico}) falhou (status {resposta.status_code}). Tente de novo."
                 )
             return (resposta.json().get("text") or "").strip()
     raise TranscricaoErro(f"{servico[0].upper()}{servico[1:]} atingiu o limite de uso. Tente de novo em instantes.")
@@ -337,12 +351,16 @@ async def health():
         try:
             await mongo_client.admin.command("ping")
             mongo_status = "conectado"
-        except Exception as exc:  # noqa: BLE001
-            mongo_status = f"erro: {exc}"
+        except Exception:  # noqa: BLE001
+            # Rota pública: o detalhe (host do banco, motivo) vai só para o log.
+            log.exception("health: MongoDB sem resposta")
+            mongo_status = "erro"
 
     return {
         "status": "ok",
         "mongodb": mongo_status,
+        # "desligada" = falta SOPHIA_API_SECRET: qualquer um que achar a URL chama a API direto.
+        "protecao_api": "ligada" if protecao_ligada() else "desligada",
         "transcricao": {
             "openai": f"openai ({MODELO_TRANSCRICAO_OPENAI})",
             "groq": f"groq ({GROQ_WHISPER_MODELO}, só fora da Vercel)",
@@ -434,6 +452,17 @@ class AceiteTermosRequest(BaseModel):
     user_id: str
 
 
+# Teto de um relato (transcrição ou texto escrito): ~4 horas de fala. Acima disso é abuso.
+LIMITE_TEXTO_RELATO = 300_000
+
+
+def erro_interno(mensagem: str, exc: BaseException) -> JSONResponse:
+    """500 sem o detalhe da exceção na resposta (ele vai para o log): não entrega pistas do banco
+    ou do código para quem está sondando a API."""
+    log.error("%s: %s", mensagem, exc, exc_info=exc)
+    return JSONResponse({"erro": mensagem}, status_code=500)
+
+
 # Mude quando o texto das cláusulas mudar: quem aceitou outra versão vê os termos de novo.
 VERSAO_TERMOS = "2026-10"
 
@@ -455,6 +484,8 @@ NOME_PLANOS = {"basico": "Básico", "intermediario": "Intermediário", "pro": "P
 async def revisar_transcricao(payload: RevisarTextoRequest):
     if not payload.texto.strip():
         return {"texto_revisado": payload.texto}
+    if len(payload.texto) > LIMITE_TEXTO_RELATO:
+        return JSONResponse({"erro": "O texto é grande demais para revisar."}, status_code=413)
 
     # Sempre o mesmo provedor e modelo da análise (em produção, o GPT da OpenAI).
     try:
@@ -618,7 +649,7 @@ async def cadastro(payload: CadastroRequest):
     except Exception as exc:  # noqa: BLE001
         if "duplicate" in str(exc).lower():
             return JSONResponse({"erro": "Já existe uma conta com este email."}, status_code=400)
-        return JSONResponse({"erro": str(exc)}, status_code=500)
+        return erro_interno("Não foi possível concluir agora. Tente de novo.", exc)
 
     return {"usuario": {"_id": user_id, "name": nome, "email": email}}
 
@@ -629,6 +660,12 @@ async def entrar(payload: EntrarRequest):
     senha = payload.senha
     if not email or not senha:
         return JSONResponse({"erro": "Informe email e senha."}, status_code=400)
+    if len(email) > 254:
+        return JSONResponse({"erro": "Email ou senha inválidos."}, status_code=401)
+    # Senha errada muitas vezes na mesma conta (de qualquer IP): espera a janela virar.
+    espera = await limitador.conta_travada(email)
+    if espera:
+        return resposta_429(espera)
 
     try:
         if users_collection is not None:
@@ -641,6 +678,9 @@ async def entrar(payload: EntrarRequest):
         raise
 
     if not documento:
+        # Mesmo custo de uma senha errada: o tempo de resposta não revela se o email tem conta.
+        _senha_confere(senha, {"password_hash": _hash_falso()})
+        await limitador.registrar_falha_de_senha(email)
         return JSONResponse({"erro": "Email ou senha inválidos."}, status_code=401)
 
     if documento.get("google_sub") and not documento.get("password_hash"):
@@ -648,6 +688,7 @@ async def entrar(payload: EntrarRequest):
             {"erro": "Esta conta entra com o Google. Use o botão do Google abaixo."}, status_code=401
         )
     if not _senha_confere(senha, documento):
+        await limitador.registrar_falha_de_senha(email)
         return JSONResponse({"erro": "Email ou senha inválidos."}, status_code=401)
 
     return {"usuario": usuario_publico(documento)}
@@ -655,6 +696,14 @@ async def entrar(payload: EntrarRequest):
 
 # O bcrypt só usa os primeiros 72 bytes e, na versão 5, recusa senha maior com erro.
 LIMITE_BCRYPT = 72
+_HASH_FALSO: list[str] = []
+
+
+def _hash_falso() -> str:
+    """Hash bcrypt de uma senha qualquer, criado uma vez, para conferir quando o email não existe."""
+    if not _HASH_FALSO:
+        _HASH_FALSO.append(bcrypt.hashpw(uuid.uuid4().bytes, bcrypt.gensalt()).decode("utf-8"))
+    return _HASH_FALSO[0]
 
 
 def _senha_confere(senha: str, documento: dict) -> bool:
@@ -793,7 +842,12 @@ async def vincular_google(payload: VincularGoogleRequest):
         return JSONResponse(
             {"erro": "Esta conta Google já está ligada a outra conta Sophia."}, status_code=409
         )
+    # A mesma trava do login por senha: aqui também se confere a senha da conta.
+    espera = await limitador.conta_travada(google["email"])
+    if espera:
+        return resposta_429(espera)
     if not _senha_confere(payload.senha, existente):
+        await limitador.registrar_falha_de_senha(google["email"])
         return JSONResponse({"erro": "Senha incorreta."}, status_code=401)
 
     if not ligado:
@@ -905,7 +959,7 @@ async def assinar(payload: AssinaturaRequest):
                     usuario["updated_at"] = agora
             _gravar_users_arquivo(usuarios)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"erro": str(exc)}, status_code=500)
+        return erro_interno("Não foi possível concluir agora. Tente de novo.", exc)
 
     return {"assinatura": documento}
 
@@ -945,7 +999,7 @@ async def trocar_plano(payload: TrocaPlanoRequest):
                     item["updated_at"] = agora
             _gravar_users_arquivo(usuarios)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"erro": str(exc)}, status_code=500)
+        return erro_interno("Não foi possível concluir agora. Tente de novo.", exc)
 
     return {"usuario": usuario_publico({**usuario, "subscription": novo_resumo})}
 
@@ -978,7 +1032,7 @@ async def cancelar_conta(payload: CancelarContaRequest):
                     item["updated_at"] = agora
             _gravar_users_arquivo(usuarios)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"erro": str(exc)}, status_code=500)
+        return erro_interno("Não foi possível concluir agora. Tente de novo.", exc)
 
     usuario["account_active"] = False
     return {"usuario": usuario_publico(usuario)}
@@ -1009,7 +1063,7 @@ async def aceitar_termos(payload: AceiteTermosRequest):
                     item.update(campos)
             _gravar_users_arquivo(usuarios)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"erro": str(exc)}, status_code=500)
+        return erro_interno("Não foi possível concluir agora. Tente de novo.", exc)
 
     usuario.update(campos)
     return {"usuario": usuario_publico(usuario)}
@@ -1071,8 +1125,16 @@ async def listar_casos(user_id: str = ""):
     return {"casos": casos}
 
 
+def _so_texto(payload: dict, campos: tuple) -> bool:
+    """Os campos do corpo são texto (ou ausentes). Um objeto como {"$ne": null} vira 400 antes de
+    chegar a uma consulta do MongoDB."""
+    return all(payload.get(c) is None or isinstance(payload.get(c), str) for c in campos)
+
+
 @app.post("/casos")
 async def criar_caso(payload: dict):
+    if not _so_texto(payload, ("user_id", "caso_id", "title", "client_name", "legal_area")):
+        return JSONResponse({"erro": "Dados inválidos."}, status_code=400)
     user_id = (payload.get("user_id") or "").strip()
     caso_id = (payload.get("caso_id") or "").strip()
     title = (payload.get("title") or "").strip()
@@ -1138,6 +1200,8 @@ async def criar_caso(payload: dict):
 
 @app.patch("/casos/{caso_id}")
 async def atualizar_caso(caso_id: str, payload: dict):
+    if not _so_texto(payload, ("user_id", "folder", "status", "legal_area")):
+        return JSONResponse({"erro": "Dados inválidos."}, status_code=400)
     user_id = (payload.get("user_id") or "").strip()
     if not user_id:
         return JSONResponse({"erro": "Informe o usuário."}, status_code=400)
@@ -1252,13 +1316,21 @@ async def salvar_transcricao(payload: dict):
     relato escrito à mão), created_at e, no áudio, duration_seconds. Nada é gravado em outra
     collection; os documentos anexados ficam em `documents`.
     """
-    texto = (payload.get("texto") or "").strip()
-    user_id = (payload.get("user_id") or "").strip()
-    caso_id = (payload.get("caso_id") or "").strip()
-    origem = (payload.get("origem") or "audio").strip().lower()
+    # Só texto: um objeto aqui (ex.: {"$ne": null}) nunca chega a uma consulta do Mongo.
+    campos = {chave: payload.get(chave) for chave in ("texto", "user_id", "caso_id", "origem")}
+    if any(valor is not None and not isinstance(valor, str) for valor in campos.values()):
+        return JSONResponse({"erro": "Dados inválidos."}, status_code=400)
+    texto = (campos["texto"] or "").strip()
+    user_id = (campos["user_id"] or "").strip()
+    caso_id = (campos["caso_id"] or "").strip()
+    origem = (campos["origem"] or "audio").strip().lower()
     duracao_segundos = _duracao_audio(payload.get("duracao_segundos"))
     if not texto:
         return {"erro": "Texto vazio, nada para salvar."}
+    if len(texto) > LIMITE_TEXTO_RELATO:
+        return JSONResponse({"erro": "O relato é grande demais para salvar."}, status_code=413)
+    if caso_id and not _caso_id_valido(caso_id):
+        return JSONResponse({"erro": "Caso inválido."}, status_code=400)
     if not user_id:
         return JSONResponse(
             {"erro": "Informe o usuário para vincular a transcrição."},
@@ -1334,7 +1406,8 @@ async def salvar_transcricao(payload: dict):
                 insercao = await case_collection.insert_one(caso)
                 resultado["case_id"] = str(insercao.inserted_id)
         except Exception as exc:  # noqa: BLE001
-            resultado["erro_mongo"] = str(exc)
+            log.error("salvar-transcricao: falha no MongoDB", exc_info=exc)
+            resultado["erro_mongo"] = "Não foi possível gravar o relato no banco."
     else:
         resultado["aviso"] = "MONGODB_URI não configurada — salvo só localmente em .txt."
 
@@ -1373,6 +1446,9 @@ async def salvar_documento(payload: dict):
 
     Não grava em transcript: no repositório o arquivo fica na aba Documentos.
     """
+    if any(payload.get(c) is not None and not isinstance(payload.get(c), str)
+           for c in ("nome", "tipo", "texto", "user_id", "caso_id")):
+        return JSONResponse({"erro": "Dados inválidos."}, status_code=400)
     nome = (payload.get("nome") or "").strip()
     tipo = (payload.get("tipo") or "").strip().lower().lstrip(".")
     texto = (payload.get("texto") or "").strip()
@@ -1432,7 +1508,7 @@ async def salvar_documento(payload: dict):
             {"erro": f"Limite de {MAX_DOCUMENTOS_CASO} documentos por caso atingido."}, status_code=409
         )
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"erro": str(exc)}, status_code=500)
+        return erro_interno("Não foi possível concluir agora. Tente de novo.", exc)
     return {"documento": {"id": documento["id"], "name": documento["name"], "type": documento["type"]}}
 
 
@@ -1458,7 +1534,9 @@ async def anexar_documento(
     try:
         extraido = await asyncio.to_thread(extract_text, nome, conteudo)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"erro": f"Não foi possível ler o arquivo: {exc}"}, status_code=422)
+        log.warning("anexar-documento: falha ao extrair texto de %r: %s", nome, exc)
+        return JSONResponse({"erro": "Não foi possível ler o arquivo. Confira se ele abre normalmente."},
+                            status_code=422)
     if len(extraido.text) < 20:
         return JSONResponse(
             {"erro": "Não encontrei texto neste arquivo. Se for um PDF escaneado (imagem), ele precisa de OCR antes."},
@@ -1504,7 +1582,7 @@ async def excluir_documento(caso_id: str, documento_id: str, user_id: str = ""):
             caso["updated_at"] = momento
             _gravar_cases_arquivo(lista)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"erro": str(exc)}, status_code=500)
+        return erro_interno("Não foi possível concluir agora. Tente de novo.", exc)
     return Response(status_code=204)
 
 
@@ -1578,7 +1656,7 @@ async def websocket_transcribe(websocket: WebSocket):
                     texto = await transcrever_audio(audio_bytes, "bloco.webm")
             except Exception as exc:  # noqa: BLE001
                 await websocket.send_json(
-                    {"type": "error", "message": f"Falha ao transcrever: {exc}"}
+                    {"type": "error", "message": "Falha ao transcrever este trecho."}
                 )
                 continue
             if texto:

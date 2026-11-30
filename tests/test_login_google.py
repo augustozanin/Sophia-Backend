@@ -164,6 +164,8 @@ class RotasDoLogin(ComGoogleFalso):
     def setUp(self):
         super().setUp()
         import main
+        from seguranca import Limitador
+        main.limitador = Limitador(None)  # nunca o MongoDB do .env
 
         self.main = main
         self.usuarios = []
